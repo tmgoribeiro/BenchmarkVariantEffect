@@ -1,0 +1,2 @@
+# shell scripts keep LF line endings (bash fails on CRLF), whatever core.autocrlf is set to
+*.sh text eol=lf

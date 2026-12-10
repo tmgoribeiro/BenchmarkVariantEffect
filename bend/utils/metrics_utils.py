@@ -16,16 +16,29 @@ results/pooling_strategies/<model>/<dataset>/ (see pooling_dir):
 
 Every csv has the bed columns (label, chromosome, ...) and one distance column.
 
+CADD (scripts/predict_variant_effects_cadd.py) is stored as one more model, cadd, with only the first two files:
+its csv holds the CADD RawScore in the distance column, and its pickle the CADD annotations as ref with alt = 0,
+so that the diff features are the annotations. Those annotations have missing values, filled per fold (impute_fold).
+
 Every output goes to results/<script>/<model>/<dataset>/, or results/<script>/<dataset>/ for the scripts
 that only look at a dataset (see results_dir):
 
-    <run>.csv   the results of the run, overwritten when the same run is repeated
+    <run>.csv   the results of the run, overwritten when the same run is repeated (<run>_chrom.csv with --cv chrom)
     log.txt     one line per run with its settings and main numbers, never overwritten
+
+Two cross-validations (--cv, see cv_splits and summarize):
+
+    stratified  --folds stratified folds; result = mean +/- std of the AUROC and AUPRC over the folds
+    chrom       leave-one-chromosome-out, as in TraitGym (Benegas et al. 2025): every chromosome is predicted by a
+                model trained on all the other chromosomes, the AUROC and AUPRC are computed on each chromosome
+                and averaged with weights = number of variants of the chromosome; +/- = bootstrap standard error
+                (1000 resamplings of the chromosomes)
 '''
 import argparse
 import pickle
 import re
 import time
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -41,7 +54,7 @@ from sklearn.preprocessing import StandardScaler
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / 'results'
 
-MODELS = ['ag', 'nt', 'dnabert', 'hyenadna', 'dnabert2', 'grover', 'borzoi']
+MODELS = ['ag', 'nt', 'dnabert', 'hyenadna', 'dnabert2', 'grover', 'borzoi', 'cadd']
 
 # how the ref and alt embeddings of a variant are combined into the classifier input
 FEATURES = {
@@ -186,8 +199,22 @@ def add_embedding_args(parser, default_features):
                              'concat = [ref, alt]. Several values run once each')
 
 
+def add_cv_args(parser):
+    '''--cv and --folds, for the scripts that train on part of the variants or report a +/- over folds.'''
+    parser.add_argument('--cv', choices=CV_MODES, default='stratified',
+                        help='stratified: --folds stratified folds, mean +/- std over the folds. chrom: '
+                             'leave-one-chromosome-out as in TraitGym, AUROC/AUPRC per chromosome averaged with '
+                             'weights = number of variants, +/- bootstrap standard error. Default stratified')
+    parser.add_argument('--folds', type=int, default=5, help='Number of folds of --cv stratified')
+
+
+def cv_run_name(name, args):
+    '''Results file name of a run: --cv chrom adds _chrom, so it does not overwrite the stratified results.'''
+    return f'{name}_chrom' if args.cv == 'chrom' else name
+
+
 def add_mlp_args(parser):
-    parser.add_argument('--folds', type=int, default=5)
+    add_cv_args(parser)
     parser.add_argument('--epochs', type=int, default=10)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--weight_decay', type=float, default=1e-4)
@@ -260,12 +287,37 @@ def load_annotation(path, idx):
     return annotation
 
 
+def chromosomes(annotation):
+    '''Chromosome of each variant without the chr prefix (1, 2, ..., X): the folds of --cv chrom.'''
+    return annotation['chromosome'].astype(str).str.replace(r'^chr', '', regex=True).to_numpy()
+
+
 def build_features(ref, alt, feature):
+    if feature == 'prod' and not alt.any():
+        # CADD and other annotations are stored as ref with alt = 0 (see the docstring of this file)
+        raise ValueError('These embeddings have no alt (alt = 0, e.g. CADD annotations): prod would be all zeros, use diff')
     return FEATURES[feature](ref, alt).astype(np.float32)
 
 
+def impute_fold(X, tr, te):
+    '''
+    X[tr] and X[te], with each missing value replaced by the mean of its column over the training variants, as the
+    SimpleImputer(strategy='mean') that TraitGym fits on the training fold. A column missing in every training
+    variant becomes 0. Embeddings have no missing values and are returned as they are; CADD annotations have some.
+    '''
+    X_tr, X_te = X[tr], X[te]
+    if not (np.isnan(X_tr).any() or np.isnan(X_te).any()):
+        return X_tr, X_te
+    with np.errstate(invalid='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)  # mean of an all-missing column
+        mean = np.nanmean(X_tr, axis=0)
+    mean = np.where(np.isnan(mean), 0, mean).astype(X.dtype)
+    return np.where(np.isnan(X_tr), mean, X_tr), np.where(np.isnan(X_te), mean, X_te)
+
+
 def load_ensemble_embeddings(parser, args):
-    '''ref and alt embeddings of every model in --models, on the same variants in the same order, and their labels.'''
+    '''ref and alt embeddings of every model in --models, on the same variants in the same order, their labels
+    and their chromosomes.'''
     out_files = resolve_out_files(parser, args)
     emb_paths = [embeddings_path(m, args.dataset, o, args.pooling) for m, o in zip(args.models, out_files)]
     labels_path = scores_path(args.models[0], args.dataset, out_files[0])
@@ -279,29 +331,137 @@ def load_ensemble_embeddings(parser, args):
         idx = model_idx
         pairs[model] = (ref, alt)
         print(f'{model:9s} {path} | {ref.shape}')
-    y = load_annotation(labels_path, idx)['label'].to_numpy()
-    return pairs, y, out_files
+    annotation = load_annotation(labels_path, idx)
+    return pairs, annotation['label'].to_numpy(), chromosomes(annotation), out_files
 
 
 def load_ensemble_scores(parser, args):
-    '''One column per model with its --score distance, on the same variants, and their labels.'''
+    '''One column per model with its --score distance, on the same variants, their labels and their chromosomes.'''
     out_files = resolve_out_files(parser, args)
     column = score_column(args.score)
     paths = [scores_path(m, args.dataset, o, args.score) for m, o in zip(args.models, out_files)]
     check_files_exist(parser, *paths)
 
-    scores, labels = {}, None
+    scores, annotation = {}, None
     for model, path in zip(args.models, paths):
         df = pd.read_csv(path, index_col=0)
         if column not in df.columns:
             parser.error(f'No column {column} in {path}')
-        if labels is not None and not df.index.sort_values().equals(labels.index):
+        if annotation is not None and not df.index.sort_values().equals(annotation.index):
             raise ValueError(f'{model} has distances for other variants than {args.models[0]} ({path})')
         df = df.sort_index()
-        labels = df['label'] if labels is None else labels
+        annotation = df[['label', 'chromosome']] if annotation is None else annotation
         scores[model] = df[column].astype(float)
         print(f'{model:9s} {path} | {column}')
-    return pd.DataFrame(scores), labels.to_numpy(), out_files
+    return pd.DataFrame(scores), annotation['label'].to_numpy(), chromosomes(annotation), out_files
+
+
+# ---------------------------------------------------------------- cross-validation and metrics
+
+CV_MODES = ('stratified', 'chrom')
+N_BOOTSTRAPS = 1000
+
+
+def chromosome_order(c):
+    '''1, 2, ..., 22, then X, Y and any other name.'''
+    return (0, int(c), '') if c.isdigit() else (1, 0, c)
+
+
+def cv_splits(y, chrom, args):
+    '''
+    (fold name, training indices, test indices) of each fold of --cv:
+
+        stratified  --folds stratified folds, shuffled with --seed; the folds are named 1, 2, ...
+        chrom       one fold per chromosome, trained on every other chromosome (TraitGym); named after the chromosome
+    '''
+    if args.cv == 'chrom':
+        names = sorted(np.unique(chrom), key=chromosome_order)
+        if len(names) < 2:
+            raise ValueError(f'--cv chrom needs variants on at least two chromosomes, got {names}')
+        splits = [(c, np.where(chrom != c)[0], np.where(chrom == c)[0]) for c in names]
+    else:
+        skf = StratifiedKFold(n_splits=args.folds, shuffle=True, random_state=args.seed)
+        splits = [(fold, tr, te) for fold, (tr, te) in enumerate(skf.split(np.zeros(len(y)), y), 1)]
+    for name, tr, _ in splits:
+        if len(np.unique(y[tr])) < 2:
+            raise ValueError(f'The training variants of fold {name} do not have both labels')
+    return splits
+
+
+def auc_auprc(y, s):
+    '''AUROC and AUPRC, or NaN when y has a single class (neither is defined then, e.g. a chromosome without positives).'''
+    if len(np.unique(y)) < 2:
+        return float('nan'), float('nan')
+    return roc_auc_score(y, s), average_precision_score(y, s)
+
+
+def fold_row(fold, y, s):
+    '''Metrics of one test fold (one chromosome with --cv chrom). n is the weight of the fold with --cv chrom.'''
+    auc, auprc = auc_auprc(y, s)
+    return {'fold': fold, 'n': len(y), 'positives': int(np.sum(y)), 'AUC': auc, 'AUPRC': auprc}
+
+
+def err_name(cv):
+    '''What the +/- is: std over the folds (stratified) or bootstrap standard error (chrom).'''
+    return 'se' if cv == 'chrom' else 'std'
+
+
+def weighted_mean(values, weights):
+    return float(np.sum(values * weights) / np.sum(weights))
+
+
+def summarize(rows, cv):
+    '''
+    AUROC and AUPRC of a list of fold rows, with their +/-: {'AUC', 'AUC_<err>', 'AUPRC', 'AUPRC_<err>'}, <err> = err_name(cv).
+
+        stratified  mean and std over the folds
+        chrom       TraitGym's metric: mean over the chromosomes weighted by their number of variants (n), and its
+                    standard error over N_BOOTSTRAPS resamplings of the chromosomes with replacement
+
+    Folds without a metric (a single class among their variants) are left out.
+    '''
+    df = pd.DataFrame(rows).dropna(subset=['AUC', 'AUPRC'])
+    if df.empty:
+        raise ValueError('No fold has both labels among its test variants, nothing to evaluate')
+    err, out = err_name(cv), {}
+    if cv == 'chrom':
+        rng = np.random.default_rng(0)
+        samples = [rng.integers(len(df), size=len(df)) for _ in range(N_BOOTSTRAPS)]
+    for metric in ('AUC', 'AUPRC'):
+        values = df[metric].to_numpy()
+        if cv == 'chrom':
+            n = df['n'].to_numpy()
+            out[metric] = weighted_mean(values, n)
+            out[f'{metric}_{err}'] = float(np.std([weighted_mean(values[i], n[i]) for i in samples], ddof=1))
+        else:
+            out[metric], out[f'{metric}_{err}'] = float(np.mean(values)), float(np.std(values))
+    return out
+
+
+def plus_minus(summary, metric, sep=' +/- '):
+    '''"value +/- error" of a metric of summarize (or score_metrics).'''
+    err = next(k for k in summary if k.startswith(f'{metric}_'))
+    return f'{summary[metric]:.4f}{sep}{summary[err]:.4f}'
+
+
+def score_metrics(y, s, chrom, args):
+    '''
+    AUROC and AUPRC of a score that every variant has, either without training (distances) or out-of-fold
+    (predicted by a model that did not see the variant). Same keys as summarize.
+
+        stratified  over all the variants, +/- = std over the --folds stratified folds
+        chrom       per chromosome, weighted mean +/- bootstrap standard error (TraitGym's metric)
+    '''
+    if args.cv == 'chrom':
+        return summarize([fold_row(c, y[chrom == c], s[chrom == c]) for c in np.unique(chrom)], 'chrom')
+    auc, auprc = auc_auprc(y, s)
+    folds = summarize([fold_row(name, y[te], s[te]) for name, _, te in cv_splits(y, chrom, args)], 'stratified')
+    return {'AUC': auc, 'AUC_std': folds['AUC_std'], 'AUPRC': auprc, 'AUPRC_std': folds['AUPRC_std']}
+
+
+def print_fold(row, extra=''):
+    print(f"Fold {row['fold']}: AUC = {row['AUC']:.4f} | AUPRC = {row['AUPRC']:.4f} | n = {row['n']} "
+          f"({row['positives']} positive){extra}")
 
 
 # ---------------------------------------------------------------- MLP
@@ -367,23 +527,23 @@ def bce(logits, y):
     return nn.functional.binary_cross_entropy_with_logits(logits, y).item()
 
 
-def out_of_fold_logits(feats, y, args, device):
+def out_of_fold_logits(feats, y, splits, args, device):
     '''
-    Train one MLP per model in every fold and keep its logits on the held-out variants, so that every
-    variant gets one logit per model from an MLP that never saw it. Returns an array (n_variants, n_models).
+    Train one MLP per model in every fold of splits (see cv_splits) and keep its logits on the held-out variants,
+    so that every variant gets one logit per model from an MLP that never saw it. Returns an array (n_variants, n_models).
     '''
     logits = np.zeros((len(y), len(feats)))
-    skf = StratifiedKFold(n_splits=args.folds, shuffle=True, random_state=args.seed)
-    for fold, (tr, te) in enumerate(skf.split(np.zeros(len(y)), y), 1):
+    for fold, tr, te in splits:
         y_tr, y_te = to_tensor(y[tr], device), to_tensor(y[te], device)
         for m, (name, Xm) in enumerate(feats.items()):
-            scaler = StandardScaler().fit(Xm[tr])
-            X_tr, X_te = to_tensor(scaler.transform(Xm[tr]), device), to_tensor(scaler.transform(Xm[te]), device)
+            Xm_tr, Xm_te = impute_fold(Xm, tr, te)
+            scaler = StandardScaler().fit(Xm_tr)
+            X_tr, X_te = to_tensor(scaler.transform(Xm_tr), device), to_tensor(scaler.transform(Xm_te), device)
             model = train_mlp(X_tr, y_tr, args)
             fold_logits = predict_logits(model, X_te)
             logits[te, m] = fold_logits.cpu().numpy()
-            print(f'Model {name}, fold {fold}: AUC = {roc_auc_score(y[te], logits[te, m]):.4f} | '
-                  f'AUPRC = {average_precision_score(y[te], logits[te, m]):.4f} | val loss = {bce(fold_logits, y_te):.4f}')
+            auc, auprc = auc_auprc(y[te], logits[te, m])
+            print(f'Model {name}, fold {fold}: AUC = {auc:.4f} | AUPRC = {auprc:.4f} | val loss = {bce(fold_logits, y_te):.4f}')
     return logits
 
 
@@ -391,27 +551,24 @@ def out_of_fold_logits(feats, y, args, device):
 
 def mlp_settings(args):
     '''Hyperparameters of the MLP, for the log.'''
-    return {k: getattr(args, k) for k in ('folds', 'epochs', 'lr', 'weight_decay', 'batch_size', 'hidden', 'layers',
+    return {k: getattr(args, k) for k in ('epochs', 'lr', 'weight_decay', 'batch_size', 'hidden', 'layers',
                                           'dropout', 'seed', 'random')}
 
 
-def summary_fields(rows, y):
-    '''Mean +/- std of the AUROC and AUPRC of a list of per-fold rows, for the log.'''
-    return {'AUC': mean_std([r['AUC'] for r in rows]).replace(' ', ''),
-            'AUPRC': mean_std([r['AUPRC'] for r in rows]).replace(' ', ''),
+def cv_fields(args):
+    '''The cross-validation of a run, for the log.'''
+    return {'cv': args.cv, 'folds': args.folds} if args.cv == 'stratified' else {'cv': args.cv}
+
+
+def summary_fields(rows, y, cv='stratified'):
+    '''AUROC and AUPRC of a list of per-fold rows with their +/- (see summarize), for the log.'''
+    summary = summarize(rows, cv)
+    return {'AUC': plus_minus(summary, 'AUC', '+/-'), 'AUPRC': plus_minus(summary, 'AUPRC', '+/-'),
             'chance_AUPRC': f'{y.mean():.4f}', 'n_variants': len(y)}
 
 
 def mean_std(values):
     return f'{np.mean(values):.4f} +/- {np.std(values):.4f}'
-
-
-def fold_std(y, s, folds=5, seed=42):
-    '''Std of the AUROC and AUPRC of score s over the stratified folds used by the classifiers, for scores without training.'''
-    skf = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
-    m = np.array([(roc_auc_score(y[te], s[te]), average_precision_score(y[te], s[te]))
-                  for _, te in skf.split(np.zeros(len(y)), y)])
-    return m[:, 0].std(), m[:, 1].std()
 
 
 def print_summary(title, summary):

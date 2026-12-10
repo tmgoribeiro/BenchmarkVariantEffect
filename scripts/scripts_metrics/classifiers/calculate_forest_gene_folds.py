@@ -16,7 +16,7 @@ except ImportError:
     BACKEND = 'sklearn'
 
 from bend.utils.metrics_utils import (add_single_model_args, single_model_paths, load_pairs, load_annotation,
-                                      build_features, mean_std, print_summary, results_dir, save_results,
+                                      build_features, impute_fold, mean_std, print_summary, results_dir, save_results,
                                       summary_fields)
 
 
@@ -41,8 +41,9 @@ def chromosome_holdout(X, y, chrom, args):
         kwargs = {} if BACKEND == 'cuml' else {'n_jobs': -1}
         clf = RandomForestClassifier(n_estimators=args.n_estimators, max_depth=args.max_depth,
                                      random_state=args.seed, **kwargs)
-        clf.fit(X[tr], y[tr])
-        probs = clf.predict_proba(X[te])
+        X_tr, X_te = impute_fold(X, tr, te)  # missing values (CADD), filled from train only
+        clf.fit(X_tr, y[tr])
+        probs = clf.predict_proba(X_te)
         probs = probs.get() if hasattr(probs, 'get') else np.asarray(probs)  # cupy -> numpy
         probs = probs[:, 1]
 

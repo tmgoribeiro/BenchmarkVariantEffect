@@ -1,15 +1,22 @@
 #!/bin/bash
 # Every pooling strategy and every metric for every model on the TraitGym datasets:
-#   1. predict_variant_effects_pooling_strategies.py: cosine at the variant, avg_n{n}, ccs_n{n} and cls (zero-shot)
-#   2. MLP and random forest on the embeddings of each model: at the variant (no pooling), n{n} and cls
-#   3. the six ensembles, with all the models (only the models with a [CLS] token for cls)
+#   1. predict_variant_effects_pooling_strategies.py: cosine at the variant, avg_n{n}, ccs_n{n} and cls (zero-shot),
+#      and predict_variant_effects_cadd.py: CADD as one more model, cadd (TraitGym's CADD files; RawScore and annotations)
+#   2. MLP and random forest on the embeddings of each model: at the variant (no pooling), n{n} and cls; CADD: its
+#      annotations (variant only)
+#   3. the six ensembles, with all the language models (only the models with a [CLS] token for cls), and the same
+#      with CADD added (cosine_distance and variant only, the files CADD has)
+# Steps 2 and 3 run once per cross-validation in CVS: stratified (5 stratified folds) and chrom
+# (leave-one-chromosome-out with the per-chromosome weighted AUPRC, as in TraitGym; files end in _chrom).
 #
 # Run from the repository root, after scripts/run_variant_effects_traitgym.sh has created the bed files:
 #
 #     bash scripts/run_pooling_strategies_traitgym.sh
 #
-# SKIP_EMBED=1 skips step 1 (embeddings already in results/pooling_strategies/). PYTHON and GENOME can be
-# overridden from the environment, as in run_variant_effects_traitgym.sh.
+# SKIP_EMBED=1 skips the language models of step 1 (embeddings already in results/pooling_strategies/); CADD
+# takes seconds and is always prepared. CVS=chrom (or CVS=stratified)
+# runs a single cross-validation. PYTHON and GENOME can be overridden from the environment, as in
+# run_variant_effects_traitgym.sh.
 
 PYTHON=${PYTHON:-python3}
 GENOME=${GENOME:-data/genomes/GRCh38.primary_assembly.genome.fa}
@@ -17,6 +24,7 @@ BED_DIR=data/variant_effects
 CONTEXT=1024
 CAUSAL_CONTEXT=2047
 NEIGHBOURS="2 8 32 128"
+CVS=${CVS:-"stratified chrom"}   # cross-validations of steps 2 and 3
 
 MODELS="dnabert2 grover hyenadna ag nt borzoi"
 CLS_MODELS="dnabert2 grover nt"   # the models with a [CLS] token
@@ -44,8 +52,9 @@ try () {
 }
 
 run_dataset () {
-    DATASET=$1   # results folder: mendelian or complex
-    PREFIX=$2    # run name prefix: tgm2048 or tgc2048
+    DATASET=$1    # results folder: mendelian or complex
+    PREFIX=$2     # run name prefix: tgm2048 or tgc2048
+    TRAITGYM=$3   # TraitGym dataset the bed file comes from, for its CADD files
     BED=$BED_DIR/traitgym_$DATASET.bed
 
     if [ -z "$SKIP_EMBED" ]; then
@@ -59,39 +68,52 @@ run_dataset () {
                 --extra_context $CONTEXT_MODEL --neighbours $NEIGHBOURS --dataset $DATASET
         done
     fi
+    [ -f "$BED" ] || { echo "Bed file not found: $BED (run scripts/run_variant_effects_traitgym.sh first)" >&2; exit 1; }
+    try "cadd ${PREFIX}_cadd" $PYTHON scripts/predict_variant_effects_cadd.py $BED ${PREFIX}_cadd --dataset $DATASET --traitgym $TRAITGYM
 
-    # single models: MLP, random forest and PCA + MLP on every pooling
-    for MODEL in $MODELS; do
-        P_MODEL=$POOLINGS
-        [[ " $CLS_MODELS " == *" $MODEL "* ]] && P_MODEL="$POOLINGS cls"
-        for POOLING in $P_MODEL; do
-            try "mlp $DATASET $MODEL $POOLING" $PYTHON $METRICS/classifiers/calculate_classifier_AUC.py $MODEL $DATASET ${PREFIX}_$MODEL --pooling $POOLING
-            try "rf $DATASET $MODEL $POOLING" $PYTHON $METRICS/classifiers/calculate_forest_classifier_AUC.py $MODEL $DATASET ${PREFIX}_$MODEL --pooling $POOLING
-            try "pca $DATASET $MODEL $POOLING" $PYTHON $METRICS/ensemble/strat_4_Model_PCA.py $DATASET --models $MODEL --out_files "${PREFIX}_{model}" --pooling $POOLING
+    for CV in $CVS; do
+        # single models: MLP, random forest and PCA + MLP on every pooling (CADD: its annotations, in variant/)
+        for MODEL in $MODELS cadd; do
+            P_MODEL=$POOLINGS
+            [[ " $CLS_MODELS " == *" $MODEL "* ]] && P_MODEL="$POOLINGS cls"
+            [ "$MODEL" = cadd ] && P_MODEL=variant
+            for POOLING in $P_MODEL; do
+                try "mlp $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/classifiers/calculate_classifier_AUC.py $MODEL $DATASET ${PREFIX}_$MODEL --pooling $POOLING --cv $CV
+                try "rf $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/classifiers/calculate_forest_classifier_AUC.py $MODEL $DATASET ${PREFIX}_$MODEL --pooling $POOLING --cv $CV
+                try "pca $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/ensemble/strat_4_Model_PCA.py $DATASET --models $MODEL --out_files "${PREFIX}_{model}" --pooling $POOLING --cv $CV
+            done
         done
-    done
 
-    # ensembles of the distances: all the models, and the [CLS] models for cls
-    for SCORE in $SCORES cls; do
-        ENS=$MODELS
-        [ "$SCORE" = cls ] && ENS=$CLS_MODELS
+        # ensembles of the distances: all the models, and the [CLS] models for cls
+        for SCORE in $SCORES cls; do
+            ENS=$MODELS
+            [ "$SCORE" = cls ] && ENS=$CLS_MODELS
+            for STRAT in strat_1_Cosine_average strat_2_Cosine_LG; do
+                try "$STRAT $DATASET $SCORE $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --score $SCORE --cv $CV
+            done
+        done
+
+        # ensembles of the embeddings
+        for POOLING in $POOLINGS cls; do
+            ENS=$MODELS
+            [ "$POOLING" = cls ] && ENS=$CLS_MODELS
+            for STRAT in strat_3_PCA strat_4_Model_PCA strat_5_Model_Clf_avg strat_6_Model_Clf_LG; do
+                try "$STRAT $DATASET $POOLING $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --pooling $POOLING --cv $CV
+            done
+        done
+
+        # the same ensembles with CADD added: its RawScore with the cosine distances, its annotations with the embeddings
         for STRAT in strat_1_Cosine_average strat_2_Cosine_LG; do
-            try "$STRAT $DATASET $SCORE" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --score $SCORE
+            try "$STRAT $DATASET cosine_distance +cadd $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $MODELS cadd --out_files "${PREFIX}_{model}" --score cosine_distance --cv $CV
         done
-    done
-
-    # ensembles of the embeddings
-    for POOLING in $POOLINGS cls; do
-        ENS=$MODELS
-        [ "$POOLING" = cls ] && ENS=$CLS_MODELS
         for STRAT in strat_3_PCA strat_4_Model_PCA strat_5_Model_Clf_avg strat_6_Model_Clf_LG; do
-            try "$STRAT $DATASET $POOLING" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --pooling $POOLING
+            try "$STRAT $DATASET variant +cadd $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $MODELS cadd --out_files "${PREFIX}_{model}" --pooling variant --cv $CV
         done
     done
 }
 
-run_dataset mendelian tgm2048
-run_dataset complex tgc2048
+run_dataset mendelian tgm2048 mendelian_traits_matched_9
+run_dataset complex tgc2048 complex_traits_matched_9
 
 if [ ${#FAILED[@]} -eq 0 ]; then
     echo "=== All runs finished. Results in results/<script>/<model>/<dataset>/"
