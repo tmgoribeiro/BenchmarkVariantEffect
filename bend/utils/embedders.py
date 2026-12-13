@@ -809,7 +809,8 @@ class AlphaGenomeEmbedder(BaseEmbedder):
                 dna_onehot = self.encoder.transform_integer(sequence=s, return_onehot=True)
                 dna_onehot = torch.tensor(dna_onehot).unsqueeze(0).cuda()
 
-                emb = self.model.encode(dna_onehot, organism_index=0, resolutions=(1,))
+                organism_index = torch.zeros(1, dtype=torch.long, device=dna_onehot.device)  # 0 = human, one per sequence
+                emb = self.model.encode(dna_onehot, organism_index=organism_index, resolutions=(1,))
                 embeddings.append(emb['embeddings_1bp'].cpu().numpy())
 
         return embeddings
