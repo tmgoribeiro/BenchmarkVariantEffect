@@ -12,13 +12,20 @@ Embedders can be used as follows. Please check the individual classes for more d
 
 ``embedding = embedder(sequence, remove_special_tokens=True, upsample_embeddings=True)``
 
+CADDEmbedder is the exception: CADD scores variants, not sequences, so its ``embed`` takes the variants
+(chromosome, position, ref, alt) and returns their CADD annotations.
+
 '''
+import gzip
+import io
 import math
 import os
 from functools import partial
+from pathlib import Path
 from typing import Iterable, List
 
 import numpy as np
+import pandas as pd
 import torch
 from alphagenome_pytorch import AlphaGenome
 from peft import LoraConfig, get_peft_model
@@ -920,3 +927,176 @@ class BorzoiEmbedder(BaseEmbedder):
                 embeddings.append(embedding)
 
         return embeddings
+
+
+##
+## CADD v1.7 (GRCh38) https://cadd.gs.washington.edu/, used as in TraitGym (Benegas et al. 2025)
+
+CADD_URL = 'https://krishna.gs.washington.edu/download/CADD/v1.7/GRCh38/whole_genome_SNVs_inclAnno.tsv.gz'
+CADD_TRAITGYM_DATASETS = ['mendelian_traits_matched_9', 'complex_traits_matched_9', 'mendelian_traits_all', 'complex_traits_all']
+CADD_COORDINATES = ['chrom', 'pos', 'ref', 'alt']
+
+# TraitGym's "CADD" feature set (config/config.yaml, cadd: features) and the value CADD uses for a missing annotation
+# (trackData na_value, from CADD-scripts src/scripts/lib/tracks.py, as copied in TraitGym's workflow/rules/features/cadd.smk).
+# None: no default, the value stays missing.
+CADD_FEATURES = {
+    'GC': 0.42, 'CpG': 0.02, 'motifECount': 0, 'motifEHIPos': 0, 'motifEScoreChng': 0, 'cDNApos': 0, 'relcDNApos': 0,
+    'CDSpos': 0, 'relCDSpos': 0, 'protPos': 0, 'relProtPos': 0, 'Dst2Splice': 0, 'minDistTSS': 5.5, 'minDistTSE': 5.5,
+    'SIFTval': 0, 'PolyPhenVal': 0, 'priPhCons': 0.115, 'mamPhCons': 0.079, 'verPhCons': 0.094, 'priPhyloP': -0.033,
+    'mamPhyloP': -0.038, 'verPhyloP': 0.017, 'bStatistic': 800, 'targetScan': 0,
+    'mirSVR-Score': None, 'mirSVR-E': None, 'mirSVR-Aln': None,
+    **{f'cHmm_E{i}': 1.92 for i in range(1, 26)},
+    'GerpRS': 0, 'GerpRSpval': 0, 'GerpN': 1.91, 'GerpS': -0.2, 'tOverlapMotifs': 0, 'motifDist': 0,
+    'EncodeH3K4me1-sum': 0.76, 'EncodeH3K4me1-max': 0.37, 'EncodeH3K4me2-sum': 0.73, 'EncodeH3K4me2-max': 0.37,
+    'EncodeH3K4me3-sum': 0.81, 'EncodeH3K4me3-max': 0.38, 'EncodeH3K9ac-sum': 0.82, 'EncodeH3K9ac-max': 0.41,
+    'EncodeH3K9me3-sum': 0.81, 'EncodeH3K9me3-max': 0.38, 'EncodeH3K27ac-sum': 0.74, 'EncodeH3K27ac-max': 0.36,
+    'EncodeH3K27me3-sum': 0.93, 'EncodeH3K27me3-max': 0.47, 'EncodeH3K36me3-sum': 0.71, 'EncodeH3K36me3-max': 0.39,
+    'EncodeH3K79me2-sum': 0.64, 'EncodeH3K79me2-max': 0.34, 'EncodeH4K20me1-sum': 0.88, 'EncodeH4K20me1-max': 0.47,
+    'EncodeH2AFZ-sum': 0.9, 'EncodeH2AFZ-max': 0.42, 'EncodeDNase-sum': 0.0, 'EncodeDNase-max': 0.0,
+    'EncodetotalRNA-sum': 0.0, 'EncodetotalRNA-max': 0.0, 'Grantham': 0,
+    'SpliceAI-acc-gain': 0, 'SpliceAI-acc-loss': 0, 'SpliceAI-don-gain': 0, 'SpliceAI-don-loss': 0,
+    'MMSp_acceptorIntron': None, 'MMSp_acceptor': None, 'MMSp_exon': None, 'MMSp_donor': None, 'MMSp_donorIntron': None,
+    'Dist2Mutation': 0, 'Freq100bp': 0, 'Rare100bp': 0, 'Sngl100bp': 0, 'Freq1000bp': 0, 'Rare1000bp': 0,
+    'Sngl1000bp': 0, 'Freq10000bp': 0, 'Rare10000bp': 0, 'Sngl10000bp': 0, 'dbscSNV-ada_score': 0, 'dbscSNV-rf_score': 0,
+    'RemapOverlapTF': -0.5, 'RemapOverlapCL': -0.5, 'EsmScoreMissense': 0, 'EsmScoreInFrame': 0, 'EsmScoreFrameshift': 0,
+    **{f'RegSeq{i}': None for i in range(8)},
+    'Aparent2': -0.0013, 'ZooPriPhyloP': 0.005, 'ZooVerPhyloP': -0.146, 'ZooRoCC': 0, 'ZooUCE': 0,
+    'Roulette-MR': 0.094, 'Roulette-AR': 0.105, 'RawScore': None,
+}
+
+
+class CADDEmbedder(BaseEmbedder):
+    '''
+    CADD v1.7 (GRCh38) as a model, as in TraitGym (Benegas et al. 2025). CADD has no sequence model: the "embedding"
+    of a variant is its CADD annotations (TraitGym's "CADD" feature set, RawScore included), and its score is the
+    RawScore (TraitGym's zero-shot model CADD.plus.RawScore; higher = more deleterious).
+
+    The source (the checkpoint argument of the prediction scripts) is one of:
+
+        a TraitGym dataset (CADD_TRAITGYM_DATASETS)
+            the features/CADD.parquet that TraitGym distributes for it: the files of the paper (needs huggingface_hub)
+        a CADD file with annotations, bgzipped and tabix-indexed, path or URL (CADD_URL: the v1.7 GRCh38 file)
+            the CADD rows of the variant positions are read with tabix (needs pysam; Linux or macOS, WSL on Windows)
+        a file of CADD rows already extracted with tabix -h (tsv or tsv.gz, no .tbi index next to it)
+
+    The CADD rows of the last two are processed as TraitGym's cadd_process rule: one row per variant, the annotations
+    of CADD_FEATURES, CADD's default value in place of the missing ones, and the columns that are all missing or
+    constant are dropped. Values still missing stay NaN: the metric scripts fill them with the training mean of each
+    fold, as the SimpleImputer of TraitGym.
+    '''
+
+    def load_model(self, source: str = CADD_URL, **kwargs):
+        self.source = source
+        if source in CADD_TRAITGYM_DATASETS:
+            self.kind = 'traitgym'
+        elif source.startswith(('http://', 'https://', 'ftp://')) or Path(source + '.tbi').exists():
+            self.kind = 'tabix'
+        elif Path(source).exists():
+            self.kind = 'rows'
+        else:
+            raise ValueError(f'CADD source {source!r} is neither a TraitGym dataset ({CADD_TRAITGYM_DATASETS}), '
+                             f'a tabix-indexed CADD file or URL, nor a file of CADD rows')
+
+    @staticmethod
+    def variant_keys(annotation, variant_idx: int = 0):
+        '''
+        chrom (without chr), 1-based pos, ref and alt of each row of a bed annotation, the coordinates of CADD and
+        TraitGym. The variant is at index variant_idx of the segment [start, end) (0 for the bed file as read).
+        Without a ref column the variants are matched on chrom, pos and alt.
+        '''
+        keys = pd.DataFrame({'chrom': annotation['chromosome'].astype(str).str.replace(r'^chr', '', regex=True),
+                             'pos': annotation['start'].astype(int) + variant_idx + 1,
+                             'alt': annotation['alt']}, index=annotation.index)
+        if 'ref' in annotation.columns:
+            keys.insert(2, 'ref', annotation['ref'])
+        return keys
+
+    def embed(self, variants: pd.DataFrame, disable_tqdm: bool = False, **kwargs) -> pd.DataFrame:
+        '''
+        CADD annotations of the variants (one row of variant_keys per variant). Returns a DataFrame with the index
+        of `variants` and one column per annotation, RawScore included; missing values are NaN. Every variant
+        must be found in CADD and have a RawScore.
+        '''
+        if self.kind == 'traitgym':
+            annotations = self._match(variants, self._traitgym_features())
+        else:
+            rows = self._read_rows() if self.kind == 'rows' else self._query(variants, disable_tqdm)
+            print(f'{len(rows)} CADD rows read from {self.source}')
+            annotations = self._process(rows, variants)
+        if annotations['RawScore'].isna().any():
+            raise ValueError(f'{annotations["RawScore"].isna().sum()} variants have no CADD RawScore')
+        return annotations
+
+    def _traitgym_features(self):
+        '''TraitGym's features/CADD.parquet of the dataset, with the coordinates of its test.parquet (same row order).'''
+        from huggingface_hub import hf_hub_download
+        get = lambda name: pd.read_parquet(hf_hub_download('songlab/TraitGym', f'{self.source}/{name}', repo_type='dataset'))
+        test, features = get('test.parquet'), get('features/CADD.parquet')
+        if len(test) != len(features):
+            raise ValueError(f'{self.source}: test.parquet has {len(test)} rows and features/CADD.parquet {len(features)}')
+        return pd.concat([test[CADD_COORDINATES].reset_index(drop=True), features.reset_index(drop=True)], axis=1)
+
+    @staticmethod
+    def _read_table(lines):
+        '''CADD rows (tab-separated, as written by tabix -h) -> DataFrame. The header is the line starting with #Chrom.'''
+        lines = list(lines)
+        header = next((i for i, line in enumerate(lines) if line.startswith('#Chrom')), None)
+        if header is None:
+            raise ValueError('No #Chrom header line in the CADD rows (extract them with tabix -h)')
+        text = ''.join(line if line.endswith('\n') else line + '\n' for line in lines[header:])
+        # as TraitGym's cadd_process: '.' is a missing value
+        df = pd.read_csv(io.StringIO(text), sep='\t', dtype={'#Chrom': str}, na_values=['.'], low_memory=False)
+        return df.rename(columns={'#Chrom': 'chrom', 'Pos': 'pos', 'Ref': 'ref', 'Alt': 'alt'})
+
+    def _read_rows(self):
+        with (gzip.open(self.source, 'rt') if self.source.endswith('.gz') else open(self.source)) as f:
+            return self._read_table(f)
+
+    def _query(self, variants, disable_tqdm):
+        '''CADD rows at the positions of the variants, read with tabix (every alt and annotation row of each position).'''
+        try:
+            import pysam
+        except ImportError:
+            raise SystemExit('Querying CADD needs pysam (pip install pysam; Linux or macOS, WSL on Windows). Or extract '
+                             'the rows with tabix and give that file as the CADD source:\n'
+                             f'    tabix -h {self.source} -R <positions: chrom and pos, tab-separated> | gzip > rows.tsv.gz')
+        positions = variants[['chrom', 'pos']].drop_duplicates().sort_values(['chrom', 'pos'])
+        # for a URL, htslib downloads the index (.tbi) to the current directory
+        with pysam.TabixFile(self.source) as tbx:
+            lines = list(tbx.header)
+            for chrom, pos in tqdm(positions.itertuples(index=False), total=len(positions), desc='CADD positions',
+                                   disable=disable_tqdm):
+                lines += tbx.fetch(str(chrom), int(pos) - 1, int(pos))
+        return self._read_table(lines)
+
+    def _process(self, rows, variants):
+        '''
+        TraitGym's cadd_process rule on the CADD rows of the variants: the first row of each variant (CADD writes
+        one per annotation type, e.g. Transcript and Intergenic), the annotations of CADD_FEATURES, their CADD default
+        in place of a missing value, then the columns that are missing for every variant, or constant over the CADD
+        rows, are dropped.
+        '''
+        missing = [f for f in CADD_FEATURES if f not in rows.columns]
+        if missing:
+            raise ValueError(f'Annotations not in the CADD file: {missing} (TraitGym uses the v1.7 file with annotations)')
+        rows = rows.drop_duplicates(CADD_COORDINATES)[CADD_COORDINATES + list(CADD_FEATURES)]
+        V = self._match(variants, rows)
+        for feature, default in CADD_FEATURES.items():
+            if default is not None:
+                V[feature] = V[feature].fillna(default)
+        V = V.dropna(axis=1, how='all')
+        constant = rows[V.columns].nunique() <= 1
+        return V.loc[:, ~constant]
+
+    @staticmethod
+    def _match(variants, cadd):
+        '''Annotations of each variant from a table with the CADD coordinates and annotations; every variant must be found.'''
+        on = list(variants.columns)
+        features = [c for c in cadd.columns if c not in CADD_COORDINATES]
+        cadd = cadd.astype({'chrom': str}).drop_duplicates(on).set_index(on)[features]
+        keys = pd.MultiIndex.from_frame(variants)
+        found = keys.isin(cadd.index)
+        if not found.all():
+            raise ValueError(f'{(~found).sum()} variants have no CADD (wrong genome build or coordinates, or not SNVs), '
+                             f'e.g.\n{variants[~found].head().to_string()}')
+        return cadd.reindex(keys).set_axis(variants.index)

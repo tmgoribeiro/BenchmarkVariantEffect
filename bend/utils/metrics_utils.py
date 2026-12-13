@@ -16,7 +16,7 @@ results/pooling_strategies/<model>/<dataset>/ (see pooling_dir):
 
 Every csv has the bed columns (label, chromosome, ...) and one distance column.
 
-CADD (scripts/predict_variant_effects_cadd.py) is stored as one more model, cadd, with only the first two files:
+CADD (model cadd of the same script, CADDEmbedder in bend/utils/embedders.py) has only the first two files:
 its csv holds the CADD RawScore in the distance column, and its pickle the CADD annotations as ref with alt = 0,
 so that the diff features are the annotations. Those annotations have missing values, filled per fold (impute_fold).
 

@@ -26,8 +26,7 @@ scripts/
 ├── download_bend.py                               # download the BEND data
 ├── prepare_traitgym.py                            # download a TraitGym dataset as a bed file
 ├── predict_variant_effects.py                     # zero-shot scoring, embedding at the variant
-├── predict_variant_effects_pooling_strategies.py  # same scoring with several poolings, input of the metric scripts
-├── predict_variant_effects_cadd.py                # CADD as one more model (score and annotations), for the metric scripts
+├── predict_variant_effects_pooling_strategies.py  # same scoring with several poolings, input of the metric scripts (also CADD)
 ├── run_variant_effects.sh                         # every model on the BEND variant files
 ├── run_variant_effects_traitgym.sh                # every model on TraitGym
 ├── run_pooling_strategies_traitgym.sh             # every pooling, classifier and ensemble on TraitGym
@@ -53,7 +52,7 @@ pip install -e .
 - Python 3.10–3.11. `transformers` is pinned to `<=4.33.3` because the local DNABERT-2 and HyenaDNA code needs that API.
 - Borzoi: `pip install --no-deps "borzoi-pytorch>=0.5.0" intervaltree sortedcontainers` (without `--no-deps`, pip upgrades `transformers`).
 - AlphaGenome needs a CUDA GPU. The other models also run on CPU.
-- Optional: `requests beautifulsoup4 lxml` for `download_bend.py`, `pyranges` for `get_genes.py`, `scanpy scikit-misc` for `calculate_gene_metrics.py`, `pysam` for `predict_variant_effects_cadd.py` on datasets other than TraitGym (Linux or macOS; WSL on Windows).
+- Optional: `requests beautifulsoup4 lxml` for `download_bend.py`, `pyranges` for `get_genes.py`, `scanpy scikit-misc` for `calculate_gene_metrics.py`, `pysam` for CADD on datasets other than TraitGym (Linux or macOS; WSL on Windows).
 
 ## Data
 
@@ -169,24 +168,25 @@ The classifiers and ensembles take `--cv`:
 
 ## CADD
 
-`predict_variant_effects_cadd.py` adds [CADD](https://cadd.gs.washington.edu/) v1.7 (GRCh38) as one more model, `cadd`, used as in TraitGym: its `RawScore` as a zero-shot score (TraitGym's `CADD.plus.RawScore`) and its annotations as features (TraitGym's `CADD` feature set, 114 annotations on TraitGym, `RawScore` included). It writes the same files as the pooling script, in `results/pooling_strategies/cadd/<dataset>/`, so every metric script takes `cadd` like a language model:
+[CADD](https://cadd.gs.washington.edu/) v1.7 (GRCh38) is one more model of `predict_variant_effects_pooling_strategies.py`, `cadd` (`CADDEmbedder` in `bend/utils/embedders.py`), used as in TraitGym: its `RawScore` as a zero-shot score (TraitGym's `CADD.plus.RawScore`) and its annotations as features (TraitGym's `CADD` feature set, 114 annotations on TraitGym, `RawScore` included). It goes to `results/pooling_strategies/cadd/<dataset>/`, so every metric script takes `cadd` like a language model:
 
 - `cosine_distance/cosine_distance_<run_name>.csv`: the `RawScore`, in the `distance` column (higher = more deleterious);
 - `variant/embeddings_<run_name>_variant.pkl`: the annotations as `ref`, with `alt` = 0, so that the `diff` features (the default) are the annotations (`prod` is refused); their names are in `variant/features_<run_name>.txt`. Missing values are kept, and the metric scripts replace them with the mean of the training variants of each fold, as TraitGym does.
 
-The variants keep the index of the bed file, so give it the bed file the language models were run on: the ensembles need the same variants.
+Run it as the other models, with the same bed file, genome, `--extra_context` and `--dataset` (the variants keep the index of the bed file and the csv the same window coordinates, so the ensembles and the gated fusion line CADD up with the language models). The checkpoint is the CADD source:
 
 ```bash
-# TraitGym: the CADD files TraitGym distributes, those of the paper
-python scripts/predict_variant_effects_cadd.py data/variant_effects/traitgym_mendelian.bed tgm2048_cadd --dataset mendelian --traitgym mendelian_traits_matched_9
-python scripts/predict_variant_effects_cadd.py data/variant_effects/traitgym_complex.bed   tgc2048_cadd --dataset complex   --traitgym complex_traits_matched_9
+# TraitGym: the CADD files TraitGym distributes, those of the paper (checkpoint = the TraitGym dataset)
+python scripts/predict_variant_effects_pooling_strategies.py data/variant_effects/traitgym_mendelian.bed tgm2048_cadd cadd mendelian_traits_matched_9 $GENOME --extra_context 1024 --dataset mendelian
+python scripts/predict_variant_effects_pooling_strategies.py data/variant_effects/traitgym_complex.bed   tgc2048_cadd cadd complex_traits_matched_9   $GENOME --extra_context 1024 --dataset complex
 
 # any other bed file (e.g. BEND): CADD is read with tabix over the network and processed as TraitGym does (needs pysam)
-python scripts/predict_variant_effects_cadd.py data/variant_effects/variant_effects_disease.bed    disease_cadd
-python scripts/predict_variant_effects_cadd.py data/variant_effects/variant_effects_expression.bed expression_cadd
+CADD=https://krishna.gs.washington.edu/download/CADD/v1.7/GRCh38/whole_genome_SNVs_inclAnno.tsv.gz
+python scripts/predict_variant_effects_pooling_strategies.py data/variant_effects/variant_effects_disease.bed    disease_cadd    cadd $CADD $GENOME
+python scripts/predict_variant_effects_pooling_strategies.py data/variant_effects/variant_effects_expression.bed expression_cadd cadd $CADD $GENOME
 ```
 
-Without `--traitgym`, the CADD rows of each variant position are read from `--cadd_file` (default: CADD's `whole_genome_SNVs_inclAnno.tsv.gz`, over the network), or from `--cadd_rows`, a file already extracted with `tabix -h`. They are then processed as TraitGym's `cadd_process` rule: one row per variant, CADD's default value in place of a missing annotation, and the columns that are all missing or constant are dropped. On the TraitGym files both ways give the same annotations. A variant without CADD (wrong build or coordinates) stops the script.
+Without a TraitGym dataset, the CADD rows of each variant position are read with tabix from the checkpoint, a CADD file with its `.tbi` index or a URL (CADD's `whole_genome_SNVs_inclAnno.tsv.gz` above), or the checkpoint is a file of rows already extracted with `tabix -h`. They are then processed as TraitGym's `cadd_process` rule: one row per variant, CADD's default value in place of a missing annotation, and the columns that are all missing or constant are dropped. On the TraitGym files both ways give the same annotations. A variant without CADD (wrong build or coordinates) stops the script.
 
 Then, for example:
 

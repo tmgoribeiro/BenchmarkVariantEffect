@@ -1,7 +1,7 @@
 #!/bin/bash
 # Every pooling strategy and every metric for every model on the TraitGym datasets:
 #   1. predict_variant_effects_pooling_strategies.py: cosine at the variant, avg_n{n}, ccs_n{n} and cls (zero-shot),
-#      and predict_variant_effects_cadd.py: CADD as one more model, cadd (TraitGym's CADD files; RawScore and annotations)
+#      CADD included, as one more model, cadd (TraitGym's CADD files; RawScore and annotations)
 #   2. MLP and random forest on the embeddings of each model: at the variant (no pooling), n{n} and cls; CADD: its
 #      annotations (variant only)
 #   3. the six ensembles, with all the language models (only the models with a [CLS] token for cls), and the same
@@ -69,7 +69,10 @@ run_dataset () {
         done
     fi
     [ -f "$BED" ] || { echo "Bed file not found: $BED (run scripts/run_variant_effects_traitgym.sh first)" >&2; exit 1; }
-    try "cadd ${PREFIX}_cadd" $PYTHON scripts/predict_variant_effects_cadd.py $BED ${PREFIX}_cadd --dataset $DATASET --traitgym $TRAITGYM
+    [ -f "$GENOME" ] || { echo "Reference genome not found: $GENOME (set GENOME=<path to the GRCh38 fasta>)" >&2; exit 1; }
+    # CADD: the checkpoint is the TraitGym dataset whose CADD files are used
+    try "pooling ${PREFIX}_cadd" $PYTHON scripts/predict_variant_effects_pooling_strategies.py \
+        $BED ${PREFIX}_cadd cadd $TRAITGYM $GENOME --extra_context $CONTEXT --dataset $DATASET
 
     for CV in $CVS; do
         # single models: MLP, random forest and PCA + MLP on every pooling (CADD: its annotations, in variant/)
