@@ -7,7 +7,7 @@ as anotações do CADD (RawScore incluído), escritas em results/pooling_strateg
 scripts/predict_variant_effects_pooling_strategies.py, como os embeddings dos outros modelos.
 
 Este ficheiro só tem a CONFIGURAÇÃO e o fio condutor (main). O resto está nos outros ficheiros da pasta:
-    data.py     ler e alinhar os dados, folds por cromossoma, valores em falta + StandardScaler + PCA por fold, dados sintéticos
+    data.py     ler e alinhar os dados, folds, valores em falta + StandardScaler + PCA por fold, dados sintéticos
     model.py    as redes: tradutor, gate, mistura, classificador (e o baseline de concatenação)
     train.py    treino com early stopping e métricas
     methods.py  a gated fusion, os baselines, o stacking e a ablação
@@ -19,10 +19,18 @@ Exemplos (a partir da raiz do repositório):
     python scripts/gated_fusion/gated_fusion.py --dataset complex --weight_fn sigmoid --ablation
     python scripts/gated_fusion/gated_fusion.py --dataset mendelian --base_model alphagenome
     python scripts/gated_fusion/gated_fusion.py --dataset embeddings_bend_disease --run_template bd2048_{model}
+    python scripts/gated_fusion/gated_fusion.py --dataset mendelian --models ag borzoi cadd --cv chrom
 
 O dataset é qualquer pasta de results/pooling_strategies/<modelo>/ (TraitGym, BEND, ...). O run de cada modelo é o
-único que estiver na pasta, ou o de --run_template se houver vários. A consequence que entra no gate é a coluna
-consequence/Consequence do bed, outra com --consequence_column, ou nenhuma (--consequence_column none).
+único que estiver na pasta, ou o de --run_template se houver vários.
+
+Validação cruzada e métricas: as mesmas dos ensembles (scripts/scripts_metrics/ensemble), para as tabelas serem
+comparáveis. --cv stratified: 5 folds estratificados (seed 42), AUROC/AUPRC sobre todas as variantes ± desvio
+padrão sobre os folds. --cv chrom: leave-one-chromosome-out, AUROC/AUPRC por cromossoma, média pesada pelo número
+de variantes ± erro padrão por bootstrap (TraitGym). Resultados em results/<modelos>/<dataset>/<config>[_chrom]/.
+
+A consequence que entra no gate é a coluna consequence/Consequence do bed, outra com --consequence_column, ou
+nenhuma (--consequence_column none).
 
 Os valores do bloco CONFIGURAÇÃO são os de omissão; os argumentos da linha de comando sobrepõem-nos.
 '''
@@ -64,12 +72,13 @@ VARIANT_FEATURES = "diff"        # ATIVA: ALT − REF
 # --- Dados, arquitetura e treino (também alteráveis na linha de comando) ---
 DATASET = "mendelian"            # qualquer pasta de results/pooling_strategies/<modelo>/ (mendelian, complex, embeddings_bend_disease, ...)
 MODELS = ["ag", "borzoi", "dnabert2", "grover", "hyenadna", "nt", "cadd"]
-PCA_COMPONENTS = 64              # componentes da PCA por modelo (0 = sem PCA)
+PCA_COMPONENTS = 256             # componentes da PCA por modelo, como o strat_4 (0 = sem PCA; o CADD fica com as suas ~114)
 D = 64                           # dimensão comum d dos tradutores
 DROPOUT = 0.1                    # dropout dos tradutores e do classificador
 LR, WEIGHT_DECAY, BATCH_SIZE = 1e-3, 1e-2, 128
 MAX_EPOCHS, PATIENCE = 300, 15
-N_FOLDS = 5                      # validação cruzada exterior (GroupKFold por cromossoma)
+CV = "stratified"                # validação cruzada exterior, como nos ensembles: stratified ou chrom
+N_FOLDS = 5                      # número de folds de --cv stratified
 STACK_FOLDS = 5                  # CV interior do stacking (também por cromossoma)
 SEED = 42
 
@@ -126,7 +135,10 @@ def parse_args():
     p.add_argument('--batch_size', type=int, default=BATCH_SIZE)
     p.add_argument('--max_epochs', type=int, default=MAX_EPOCHS)
     p.add_argument('--patience', type=int, default=PATIENCE)
-    p.add_argument('--folds', type=int, default=N_FOLDS)
+    p.add_argument('--cv', choices=['stratified', 'chrom'], default=CV,
+                   help='os folds e a métrica dos ensembles. stratified: --folds folds estratificados, ± desvio padrão. '
+                        'chrom: leave-one-chromosome-out, métrica por cromossoma pesada (TraitGym), ± erro padrão')
+    p.add_argument('--folds', type=int, default=N_FOLDS, help='número de folds de --cv stratified')
     p.add_argument('--stack_folds', type=int, default=STACK_FOLDS)
     p.add_argument('--seed', type=int, default=SEED)
     p.add_argument('--device', choices=['cpu', 'cuda'], default='cpu', help='cpu por omissão; cuda só se pedido')
@@ -197,18 +209,21 @@ def main():
           + ', '.join(f'{m} {X.shape[1]}' for m, X in zip(models, feats)))
 
     name = args.name or config_name(args)
-    out_dir = Path(args.out_root) / f'{dataset}_{name}'
+    mu = data_utils._metrics_utils()
+    # como os ensembles (results/<strat>/<modelos>/<dataset>/): uma pasta por combinação de modelos; _chrom com --cv chrom
+    out_dir = Path(args.out_root) / '+'.join(models) / dataset / mu.cv_run_name(name, args)
     (out_dir / 'checkpoints').mkdir(parents=True, exist_ok=True)
 
-    # ---- 2. folds: calculados UMA vez e usados por todos os métodos
-    folds = data_utils.outer_folds(chrom, y, args.folds)
-    fold_of = np.empty(len(y), dtype=int)
-    for k, (_, test) in enumerate(folds):
-        fold_of[test] = k
+    # ---- 2. folds: os dos ensembles (--cv), calculados UMA vez e usados por todos os métodos
+    folds = data_utils.outer_folds(y, chrom, args)
+    fold_of = np.empty(len(y), dtype=object)
+    for fold_name, _, test in folds:
+        fold_of[test] = fold_name
     report.save_json(out_dir / 'config.json', {
         **vars(args), 'config_name': name, 'dataset': dataset, 'models': models,
         'n_variants': int(len(y)), 'n_positive': int(y.sum()), 'consequence_categories': categories,
-        'test_chromosomes_per_fold': [sorted(set(chrom[te])) for _, te in folds],
+        'folds': [{'fold': f, 'n_train': int(len(tr)), 'n_test': int(len(te)), 'n_test_positive': int(y[te].sum())}
+                  for f, tr, te in folds],
         'torch': torch.__version__, 'command': ' '.join(sys.argv)})
 
     # ---- 3. em cada fold: pré-processar, treinar cada método, guardar as previsões do teste
@@ -223,8 +238,8 @@ def main():
         for method, s in fold_scores.items():
             scores.setdefault(method, np.full(len(y), np.nan))[test] = s
 
-    for k, (train, test) in enumerate(folds):
-        print(f'\n=== Fold {k + 1}/{len(folds)} | teste: {", ".join(sorted(set(chrom[test])))}')
+    for k, (fold_name, train, test) in enumerate(folds):
+        print(f'\n=== Fold {fold_name} ({k + 1}/{len(folds)}) | teste: {len(test)} variantes ({int(y[test].sum())} positivas)')
         fit, val = data_utils.inner_split(train, chrom, y)
         assert np.intersect1d(np.concatenate([fit, val]), test).size == 0
         splits = data_utils.prepare_fold(feats, onehot, y, fit, val, test, args.pca, args.seed)
@@ -235,7 +250,7 @@ def main():
         W[test] = p['w']
         if G is not None:
             G[test] = p['g']
-        train_info.append({'fold': k, **info})
+        train_info.append({'fold': fold_name, **info})
         torch.save(net.state_dict(), out_dir / 'checkpoints' / f'gated_fold{k}.pt')
         if args.gate_input == 'consequence':
             w_tab, g_tab = net.consequence_table()
@@ -250,9 +265,10 @@ def main():
     # ---- 4. métricas e ficheiros de resultados
     for m, s in scores.items():
         assert not np.isnan(s).any(), f'{m}: há variantes sem previsão out-of-fold'
-    results = {m: metrics(y, s, fold_of) for m, s in scores.items()}
+    cv_chrom = data_utils.cv_chromosomes(chrom)
+    results = {m: metrics(y, s, cv_chrom, args, mu) for m, s in scores.items()}
     ablation = report.ablation_summary(results, ablated)
-    report.save_json(out_dir / 'metrics.json', {'chance_AUPRC': float(y.mean()), 'methods': results,
+    report.save_json(out_dir / 'metrics.json', {'cv': args.cv, 'chance_AUPRC': float(y.mean()), 'methods': results,
                                                 'ablation': ablation, 'stacking_coefficients': stack_coefs,
                                                 'gated_training': train_info})
 
@@ -267,7 +283,7 @@ def main():
         consequence_only.to_csv(out_dir / 'gate_table_consequence_only.csv', index_label='consequence')
 
     # ---- 5. resumo no terminal
-    report.print_summary(f'{dataset} | {name} | AUPRC ao acaso = {y.mean():.4f}', results, gbc, consequence_only, ablation)
+    report.print_summary(f'{dataset} | {"+".join(models)} | {name} | cv {args.cv} | AUPRC ao acaso = {y.mean():.4f}', results, gbc, consequence_only, ablation)
     ok = report.synthetic_checks(gbc, results) if args.synthetic and base_idx is None else True
     print(f'\nResultados em {out_dir} ({time.time() - start:.0f}s)')
     if not ok:

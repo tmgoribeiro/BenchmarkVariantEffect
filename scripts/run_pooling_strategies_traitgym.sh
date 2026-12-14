@@ -4,9 +4,11 @@
 #      CADD included, as one more model, cadd (TraitGym's CADD files; RawScore and annotations)
 #   2. MLP and random forest on the embeddings of each model: at the variant (no pooling), n{n} and cls; CADD: its
 #      annotations (variant only)
-#   3. the six ensembles, with all the language models (only the models with a [CLS] token for cls), and the same
-#      with CADD added (cosine_distance and variant only, the files CADD has)
-# Steps 2 and 3 run once per cross-validation in CVS: stratified (5 stratified folds) and chrom
+#   3. the six ensembles, with all the language models (only the models with a [CLS] token for cls) and with
+#      AlphaGenome + Borzoi, and the same two with CADD added (cosine_distance and variant only, the files CADD has)
+#   4. the gated fusion (scripts/gated_fusion) of the same four combinations, on the variant embeddings, with the
+#      same folds and metric as the ensembles
+# Steps 2 to 4 run once per cross-validation in CVS: stratified (5 stratified folds) and chrom
 # (leave-one-chromosome-out with the per-chromosome weighted AUPRC, as in TraitGym; files end in _chrom).
 #
 # Run from the repository root, after scripts/run_variant_effects_traitgym.sh has created the bed files:
@@ -27,10 +29,12 @@ NEIGHBOURS="2 8 32 128"
 CVS=${CVS:-"stratified chrom"}   # cross-validations of steps 2 and 3
 
 MODELS="dnabert2 grover hyenadna ag nt borzoi"
+COMBOS=("$MODELS" "ag borzoi")   # the model combinations of the ensembles and of the gated fusion (each also + cadd)
 CLS_MODELS="dnabert2 grover nt"   # the models with a [CLS] token
 POOLINGS="variant n2 n8 n32 n128"   # variant: the variant position alone, no pooling
 SCORES="cosine_distance avg_n2 avg_n8 avg_n32 avg_n128 ccs_n2 ccs_n8 ccs_n32 ccs_n128"
 METRICS=scripts/scripts_metrics
+PCA4="--n_components 256"   # strat_4: PCA 256 per model, the setting of the tables (its default is 128)
 FAILED=()
 
 checkpoint () {
@@ -83,34 +87,41 @@ run_dataset () {
             for POOLING in $P_MODEL; do
                 try "mlp $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/classifiers/calculate_classifier_AUC.py $MODEL $DATASET ${PREFIX}_$MODEL --pooling $POOLING --cv $CV
                 try "rf $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/classifiers/calculate_forest_classifier_AUC.py $MODEL $DATASET ${PREFIX}_$MODEL --pooling $POOLING --cv $CV
-                try "pca $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/ensemble/strat_4_Model_PCA.py $DATASET --models $MODEL --out_files "${PREFIX}_{model}" --pooling $POOLING --cv $CV
+                try "pca $DATASET $MODEL $POOLING $CV" $PYTHON $METRICS/ensemble/strat_4_Model_PCA.py $DATASET --models $MODEL --out_files "${PREFIX}_{model}" --pooling $POOLING --cv $CV $PCA4
             done
         done
 
-        # ensembles of the distances: all the models, and the [CLS] models for cls
-        for SCORE in $SCORES cls; do
-            ENS=$MODELS
-            [ "$SCORE" = cls ] && ENS=$CLS_MODELS
+        for COMBO in "${COMBOS[@]}"; do
+            # ensembles of the distances (cls: the [CLS] models, only with all the models)
+            for SCORE in $SCORES cls; do
+                ENS=$COMBO
+                if [ "$SCORE" = cls ]; then [ "$COMBO" = "$MODELS" ] && ENS=$CLS_MODELS || continue; fi
+                for STRAT in strat_1_Cosine_average strat_2_Cosine_LG; do
+                    try "$STRAT $DATASET ${ENS// /+} $SCORE $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --score $SCORE --cv $CV
+                done
+            done
+
+            # ensembles of the embeddings
+            for POOLING in $POOLINGS cls; do
+                ENS=$COMBO
+                if [ "$POOLING" = cls ]; then [ "$COMBO" = "$MODELS" ] && ENS=$CLS_MODELS || continue; fi
+                for STRAT in strat_3_PCA strat_4_Model_PCA strat_5_Model_Clf_avg strat_6_Model_Clf_LG; do
+                    try "$STRAT $DATASET ${ENS// /+} $POOLING $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --pooling $POOLING --cv $CV $([ $STRAT = strat_4_Model_PCA ] && echo $PCA4)
+                done
+            done
+
+            # the same ensembles with CADD added: its RawScore with the cosine distances, its annotations with the embeddings
             for STRAT in strat_1_Cosine_average strat_2_Cosine_LG; do
-                try "$STRAT $DATASET $SCORE $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --score $SCORE --cv $CV
+                try "$STRAT $DATASET ${COMBO// /+}+cadd cosine_distance $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $COMBO cadd --out_files "${PREFIX}_{model}" --score cosine_distance --cv $CV
             done
-        done
-
-        # ensembles of the embeddings
-        for POOLING in $POOLINGS cls; do
-            ENS=$MODELS
-            [ "$POOLING" = cls ] && ENS=$CLS_MODELS
             for STRAT in strat_3_PCA strat_4_Model_PCA strat_5_Model_Clf_avg strat_6_Model_Clf_LG; do
-                try "$STRAT $DATASET $POOLING $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $ENS --out_files "${PREFIX}_{model}" --pooling $POOLING --cv $CV
+                try "$STRAT $DATASET ${COMBO// /+}+cadd variant $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $COMBO cadd --out_files "${PREFIX}_{model}" --pooling variant --cv $CV $([ $STRAT = strat_4_Model_PCA ] && echo $PCA4)
             done
-        done
 
-        # the same ensembles with CADD added: its RawScore with the cosine distances, its annotations with the embeddings
-        for STRAT in strat_1_Cosine_average strat_2_Cosine_LG; do
-            try "$STRAT $DATASET cosine_distance +cadd $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $MODELS cadd --out_files "${PREFIX}_{model}" --score cosine_distance --cv $CV
-        done
-        for STRAT in strat_3_PCA strat_4_Model_PCA strat_5_Model_Clf_avg strat_6_Model_Clf_LG; do
-            try "$STRAT $DATASET variant +cadd $CV" $PYTHON $METRICS/ensemble/$STRAT.py $DATASET --models $MODELS cadd --out_files "${PREFIX}_{model}" --pooling variant --cv $CV
+            # gated fusion of the same combination, without and with CADD (variant embeddings)
+            for GATED in "$COMBO" "$COMBO cadd"; do
+                try "gated $DATASET ${GATED// /+} $CV" $PYTHON scripts/gated_fusion/gated_fusion.py --dataset $DATASET --models $GATED --run_template "${PREFIX}_{model}" --cv $CV
+            done
         done
     done
 }

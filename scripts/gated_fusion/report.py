@@ -1,9 +1,9 @@
 '''
 report.py: as SAÍDAS. Ficheiros de resultados, tabelas impressas no terminal e verificações do teste sintético.
 
-Ficheiros escritos em results/<dataset>_<nome_da_config>/:
+Ficheiros escritos em results/<modelos>/<dataset>/<nome_da_config>[_chrom]/:
   config.json                      a configuração usada
-  metrics.json                     AUPRC e AUROC por método e por fold, ablação, pesos do stacking
+  metrics.json                     AUROC e AUPRC de cada método (a métrica dos ensembles), ablação, pesos do stacking
   oof_predictions.csv              uma linha por variante: ID, label, consequence, fold, score de cada método,
                                    pesos do gate (w_<modelo>) e g (versão 5B)
   gate_by_consequence.csv          peso médio de cada modelo por consequence (o resultado principal)
@@ -52,19 +52,18 @@ def consequence_only_table(tables, categories, weight_cols):
 
 
 def ablation_summary(results, ablated):
-    '''Queda de AUPRC (pooled) da gated fusion ao tirar cada modelo.'''
-    full = results['gated']['pooled']['AUPRC']
-    return {m: {'AUPRC_without': results[f'without_{m}']['pooled']['AUPRC'],
-                'AUPRC_drop': full - results[f'without_{m}']['pooled']['AUPRC']} for m in ablated}
+    '''Queda de AUPRC (a métrica de --cv) da gated fusion ao tirar cada modelo.'''
+    full = results['gated']['AUPRC']
+    return {m: {'AUPRC_without': results[f'without_{m}']['AUPRC'],
+                'AUPRC_drop': full - results[f'without_{m}']['AUPRC']} for m in ablated}
 
 
 def summary_table(results):
     rows = {}
     for name, r in results.items():
-        rows[name] = {'AUPRC (pooled)': f"{r['pooled']['AUPRC']:.4f}",
-                      'AUPRC (folds)': f"{r['fold_mean']['AUPRC']:.4f} ± {r['fold_std']['AUPRC']:.4f}",
-                      'AUROC (pooled)': f"{r['pooled']['AUROC']:.4f}",
-                      'AUROC (folds)': f"{r['fold_mean']['AUROC']:.4f} ± {r['fold_std']['AUROC']:.4f}"}
+        pm = {metric: next(f"{r[metric]:.4f} ± {r[k]:.4f}" for k in r if k.startswith(f'{metric}_'))
+              for metric in ('AUC', 'AUPRC')}
+        rows[name] = {'AUC': pm['AUC'], 'AUPRC': pm['AUPRC'], 'AUPRC (pooled)': f"{r['pooled']['AUPRC']:.4f}"}
     return pd.DataFrame.from_dict(rows, orient='index')
 
 
@@ -78,7 +77,7 @@ def print_summary(title, results, gbc, consequence_only, ablation):
         print('\n=== Tabela aprendida pelo gate (versão 3A, média dos folds): tipo de variante × modelo')
         print(consequence_only.round(3).to_string())
     if ablation:
-        print('\n=== Ablação leave-one-model-out (queda de AUPRC pooled ao tirar cada modelo)')
+        print('\n=== Ablação leave-one-model-out (queda de AUPRC ao tirar cada modelo)')
         print(pd.DataFrame(ablation).T.round(4).sort_values('AUPRC_drop', ascending=False).to_string())
 
 
@@ -90,7 +89,7 @@ def synthetic_checks(gbc, results):
         checks.append((f'{c}: w_B > w_A e w_B > w_C', gbc.loc[c, 'w_B'] > max(gbc.loc[c, 'w_A'], gbc.loc[c, 'w_C'])))
     checks.append(('C tem o menor peso médio', gbc.loc['ALL', 'w_C'] < min(gbc.loc['ALL', 'w_A'], gbc.loc['ALL', 'w_B'])))
     if 'mean' in results:
-        checks.append(('AUPRC gated > AUPRC média', results['gated']['pooled']['AUPRC'] > results['mean']['pooled']['AUPRC']))
+        checks.append(('AUPRC gated > AUPRC média', results['gated']['AUPRC'] > results['mean']['AUPRC']))
     print('\n=== Verificações do teste sintético')
     for text, ok in checks:
         print(f"  [{'OK' if ok else 'FALHOU'}] {text}")

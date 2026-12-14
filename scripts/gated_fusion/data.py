@@ -5,7 +5,7 @@ data.py: tudo o que tem a ver com os DADOS, antes de chegar à rede neuronal.
    (TraitGym, BEND, ...) que o script de previsão tenha corrido.
 2. Alinhar todos os modelos pelo ID da variante (chrom, pos, ref, alt), e não pela ordem das linhas.
 3. Construir a representação de cada variante a partir de REF e ALT (VARIANT_FEATURES).
-4. Criar os folds por cromossoma (GroupKFold) e a validação interna (também por cromossoma).
+4. Criar os folds (os mesmos dos ensembles: --cv stratified ou chrom) e a validação interna (por cromossoma).
 5. Em cada fold: valores em falta (CADD), StandardScaler e PCA ajustados SÓ nos índices de treino (sem fuga de informação).
 6. Gerar dados sintéticos para o teste de sanidade (--synthetic).
 
@@ -261,20 +261,30 @@ def consequence_onehot(consequence):
     return np.eye(len(categories), dtype=np.float32)[codes], categories
 
 
-# ====================================================================== folds por cromossoma
+# ====================================================================== folds
 
-def outer_folds(chrom, y, n_folds):
+def cv_chromosomes(chrom):
+    '''Cromossomas sem o prefixo chr (1, 2, ..., X), como os de --cv chrom nos scripts de métricas.'''
+    return pd.Series(chrom).astype(str).str.replace(r'^chr', '', regex=True).to_numpy()
+
+
+def outer_folds(y, chrom, cv_args):
     '''
-    Validação cruzada exterior: GroupKFold com o cromossoma como grupo. Todas as variantes de um cromossoma
-    ficam no mesmo fold, por isso o teste é sempre feito em cromossomas que o modelo nunca viu.
-    GroupKFold (sem shuffle) é determinístico: todos os métodos usam exatamente os mesmos folds.
+    Validação cruzada exterior: exatamente os folds dos scripts de métricas e dos ensembles (cv_splits de
+    bend/utils/metrics_utils.py), com a mesma ordem das variantes (a do pkl do primeiro modelo):
+
+        stratified  --folds folds estratificados, baralhados com --seed
+        chrom       leave-one-chromosome-out (TraitGym): um fold por cromossoma
+
+    cv_args: um objeto com cv, folds e seed. Devolve [(nome do fold, treino, teste)], todos os métodos usam os
+    mesmos folds.
     '''
-    folds = []
-    for train, test in GroupKFold(n_splits=n_folds).split(np.zeros(len(y)), y, groups=chrom):
-        assert not set(chrom[train]) & set(chrom[test]), 'um cromossoma aparece no treino e no teste'
-        assert len(np.unique(y[test])) == 2, 'um fold de teste só tem uma classe'
-        folds.append((np.sort(train), np.sort(test)))
-    assert np.array_equal(np.sort(np.concatenate([te for _, te in folds])), np.arange(len(y)))
+    folds = [(str(name), np.sort(train), np.sort(test))
+             for name, train, test in _metrics_utils().cv_splits(y, cv_chromosomes(chrom), cv_args)]
+    if cv_args.cv == 'chrom':
+        for _, train, test in folds:
+            assert not set(chrom[train]) & set(chrom[test]), 'um cromossoma aparece no treino e no teste'
+    assert np.array_equal(np.sort(np.concatenate([te for _, _, te in folds])), np.arange(len(y)))
     return folds
 
 

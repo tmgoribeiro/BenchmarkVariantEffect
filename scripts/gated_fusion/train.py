@@ -102,20 +102,17 @@ def train_model(model, fit, val, tc, desc=None):
     return model, {'best_epoch': best_epoch, 'epochs_run': epoch, 'val_auprc': best_auprc}
 
 
-def metrics(y, score, fold_of):
+def metrics(y, score, chrom, cv_args, mu):
     '''
-    AUPRC e AUROC: (1) sobre as previsões out-of-fold de TODOS os folds juntas ("pooled") e
-    (2) em cada fold separadamente, com média ± desvio padrão.
+    AUROC e AUPRC das previsões out-of-fold, com a métrica dos ensembles (score_metrics de
+    bend/utils/metrics_utils.py, o mesmo que o strat_5 usa nas suas previsões out-of-fold):
+
+        stratified  sobre todas as variantes, ± desvio padrão sobre os mesmos folds
+        chrom       por cromossoma, média pesada pelo número de variantes ± erro padrão por bootstrap (TraitGym)
+
+    Devolve {'AUC', 'AUC_<err>', 'AUPRC', 'AUPRC_<err>'} (<err> = std ou se) e, só para referência, 'pooled':
+    AUROC e AUPRC sobre todas as variantes juntas.
     '''
-    per_fold = []
-    for k in np.unique(fold_of):
-        sel = fold_of == k
-        per_fold.append({'fold': int(k), 'n': int(sel.sum()), 'n_pos': int(y[sel].sum()),
-                         'AUPRC': float(average_precision_score(y[sel], score[sel])),
-                         'AUROC': float(roc_auc_score(y[sel], score[sel]))})
-    auprc = [f['AUPRC'] for f in per_fold]
-    auroc = [f['AUROC'] for f in per_fold]
-    return {'pooled': {'AUPRC': float(average_precision_score(y, score)), 'AUROC': float(roc_auc_score(y, score))},
-            'fold_mean': {'AUPRC': float(np.mean(auprc)), 'AUROC': float(np.mean(auroc))},
-            'fold_std': {'AUPRC': float(np.std(auprc)), 'AUROC': float(np.std(auroc))},
-            'per_fold': per_fold}
+    out = {k: float(v) for k, v in mu.score_metrics(y, score, chrom, cv_args).items()}
+    out['pooled'] = {'AUPRC': float(average_precision_score(y, score)), 'AUC': float(roc_auc_score(y, score))}
+    return out
