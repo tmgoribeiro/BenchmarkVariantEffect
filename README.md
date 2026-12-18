@@ -30,7 +30,9 @@ scripts/
 ├── run_variant_effects.sh                         # every model on the BEND variant files
 ├── run_variant_effects_traitgym.sh                # every model on TraitGym
 ├── run_pooling_strategies_traitgym.sh             # every pooling, classifier and ensemble on TraitGym
+├── run_gated_fusion_sweep.sh                      # every configuration of the gated fusion on TraitGym
 ├── get_genes.py                                   # annotate variants with the genes they fall in
+├── gated_fusion/                                  # per-variant gating of several models (see its gated_fusion.py)
 └── scripts_metrics/
     ├── calculate_cosine_metrics.py      # AUROC/AUPRC of the distances, overall and per consequence
     ├── classifiers/                     # MLP and random forest on the embeddings of one model
@@ -197,6 +199,31 @@ python scripts/scripts_metrics/ensemble/strat_6_Model_Clf_LG.py mendelian --mode
 ```
 
 CADD only has the `cosine_distance` score and the `variant` embeddings (no `avg`, `ccs` or `cls`). In `strat_1`, the raw mean adds the `RawScore` to cosine distances on another scale; the z-scored mean is the one to compare. `run_pooling_strategies_traitgym.sh` prepares CADD on both TraitGym datasets, runs the classifiers on it and every ensemble with and without it. On BEND, the language models must first be run with `predict_variant_effects_pooling_strategies.py` for the ensembles.
+
+## Gated fusion
+
+`scripts/gated_fusion/` learns, for each variant, how much weight to give each model, instead of averaging them
+with fixed weights: a small gate network reads the variant (and its consequence) and produces one weight per
+model. `scripts/gated_fusion/gated_fusion.py` has the configuration, the folds and the metric of the ensembles
+(`--cv`), and the baselines it is compared against (each model alone, concat, mean, stacking).
+
+`run_gated_fusion_sweep.sh` runs every configuration on both TraitGym datasets, with every model and with the
+same models without CADD, so that the two can be compared:
+
+```bash
+# the 11 configurations (one axis of the CONFIGURAÇÃO block at a time) x 2 datasets x 2 model sets
+CVS=chrom bash scripts/run_gated_fusion_sweep.sh
+
+LIST=1 CVS=chrom bash scripts/run_gated_fusion_sweep.sh   # print the runs, numbered, without running them
+SWEEP=grid bash scripts/run_gated_fusion_sweep.sh         # every combination of the six structural axes
+```
+
+It needs the embeddings of every model in `results/pooling_strategies/` (CADD included; see above), and checks
+they are all there before starting. A run whose `metrics.json` already exists is skipped, so the sweep can be
+stopped and resumed, and `SHARD=i/n` splits it over the tasks of a job array (`--array=0-43` for the 44 runs of
+`CVS=chrom`). The baselines do not depend on the gate, so only the default configuration of each dataset, model
+set and cross-validation computes them; the other runs use `--no_baselines` and are about 5x faster. Results go
+to `scripts/gated_fusion/results/<models>/<dataset>/<configuration>[_chrom]/`.
 
 ## Acknowledgements and citation
 
