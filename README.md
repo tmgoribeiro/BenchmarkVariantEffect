@@ -31,6 +31,7 @@ scripts/
 ├── run_variant_effects_traitgym.sh                # every model on TraitGym
 ├── run_pooling_strategies_traitgym.sh             # every pooling, classifier and ensemble on TraitGym
 ├── run_gated_fusion_sweep.sh                      # every configuration of the gated fusion on TraitGym
+├── gated_fusion_table.py                          # every result of that sweep in one table
 ├── get_genes.py                                   # annotate variants with the genes they fall in
 ├── gated_fusion/                                  # per-variant gating of several models (see its gated_fusion.py)
 └── scripts_metrics/
@@ -211,7 +212,7 @@ model. `scripts/gated_fusion/gated_fusion.py` has the configuration, the folds a
 same models without CADD, so that the two can be compared:
 
 ```bash
-# the 11 configurations (one axis of the CONFIGURAÇÃO block at a time) x 2 datasets x 2 model sets
+# the 13 configurations (one axis of the CONFIGURAÇÃO block at a time) x 2 datasets x 2 model sets
 CVS=chrom bash scripts/run_gated_fusion_sweep.sh
 
 # or some of them, by name: default, sigmoid (1B), dim (2B), consequence (3A), vectors (3B), scores (4B),
@@ -223,12 +224,37 @@ LIST=1 CVS=chrom bash scripts/run_gated_fusion_sweep.sh   # print the runs, numb
 SWEEP=grid bash scripts/run_gated_fusion_sweep.sh         # every combination of the six structural axes
 ```
 
+On a machine with no job scheduler, `JOBS=n` does n of the runs at the same time, one core each, and
+`nohup` keeps it going after logging out:
+
+```bash
+nohup env JOBS=8 CVS=chrom CONFIGS="default sigmoid consequence vectors sparse" \
+    bash scripts/run_gated_fusion_sweep.sh > logs/sweep.out 2>&1 &
+tail -f logs/sweep.out
+```
+
+With a scheduler, `SHARD=i/n` gives the same split over the tasks of a job array (`SHARD=$SLURM_ARRAY_TASK_ID/52`
+with `--array=0-51` for the 52 runs of every configuration).
+
 It needs the embeddings of every model in `results/pooling_strategies/` (CADD included; see above), and checks
 they are all there before starting. A run whose `metrics.json` already exists is skipped, so the sweep can be
-stopped and resumed, and `SHARD=i/n` splits it over the tasks of a job array (`--array=0-43` for the 44 runs of
+stopped and resumed, and `SHARD=i/n` splits it over the tasks of a job array (`--array=0-51` for the 52 runs of
 `CVS=chrom`). The baselines do not depend on the gate, so only the default configuration of each dataset, model
 set and cross-validation computes them; the other runs use `--no_baselines` and are about 5x faster. Results go
-to `scripts/gated_fusion/results/<models>/<dataset>/<configuration>[_chrom]/`.
+to `scripts/gated_fusion/results/<models>/<dataset>/<configuration>[_chrom]/`, one folder per run, with its
+`metrics.json`, `config.json`, `oof_predictions.csv` (one row per variant: the score of every method and the
+gate's weights) and `gate_by_consequence.csv` (the gate's mean weight per model and per type of variant).
+
+`gated_fusion_table.py` reads every one of those folders and prints the whole sweep as one table: the gated
+fusion with one row per configuration and one column per dataset and model set, the baselines it has to beat,
+and the gate's mean weight per model.
+
+```bash
+python scripts/gated_fusion_table.py                          # AUPRC of every run that is there
+python scripts/gated_fusion_table.py --metric AUC
+# --out also writes the long form: one row per model set, dataset, configuration and method
+python scripts/gated_fusion_table.py --cv chrom --out gated.csv
+```
 
 ## Acknowledgements and citation
 

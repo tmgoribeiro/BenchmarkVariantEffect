@@ -170,3 +170,5 @@ cython_debug/
 runs/
 results/
 embeddings/
+# run logs of the launcher scripts
+logs/

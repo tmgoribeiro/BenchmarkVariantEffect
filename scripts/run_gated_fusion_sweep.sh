@@ -29,17 +29,30 @@
 # cluster before submitting an array. LIST=1 prints the runs, numbered, without running them; it is also how to
 # count them:
 #
-#     LIST=1 CVS=chrom bash scripts/run_gated_fusion_sweep.sh | grep -c '^\['     # 44
+#     LIST=1 CVS=chrom bash scripts/run_gated_fusion_sweep.sh | grep -c '^\['     # 52
+#
+# JOBS=n does n of the runs at the same time, each on one core, and is the way to use a machine with no job
+# scheduler. Pick n from the cores and the memory of the machine (a run needs about 1 GiB on mendelian and 2 GiB
+# on complex), but not 5 or 10 for the 20 runs of five configurations: the runs that compute the baselines are
+# 5x longer than the others and those two values put them all in one or two shards, which is slower than 8.
+#
+#     nohup env JOBS=8 CVS=chrom bash scripts/run_gated_fusion_sweep.sh > logs/sweep.out 2>&1 &
+#     grep -h '^=== gated' logs/sweep-*.out | tail      # which run each of the n is on
+#     ls scripts/gated_fusion/results/*/*/*/metrics.json | wc -l    # how many have finished
+#
+# nohup keeps it running after logging out; inside tmux or screen it is not needed. Each of the n writes to its
+# own logs/sweep-<i>.out: the file this prints to only gets the summary, at the end. Do not change this script
+# while it is running, git pull included: bash reads a script as it runs it.
 #
 # SHARD=i/n runs only the runs whose number is i modulo n, to split the sweep over the n tasks of a job array.
 # With n equal to the number of runs, each task is one run, which is the most even split (the run of the default
 # configuration is about 5x longer than the others: it is the one that computes the baselines). Each task needs
 # a single core, and no GPU: the networks are small and one thread is the fastest.
 #
-#     #SBATCH --array=0-43
+#     #SBATCH --array=0-51
 #     #SBATCH --cpus-per-task=1
 #     #SBATCH --time=12:00:00
-#     SHARD=$SLURM_ARRAY_TASK_ID/44 CVS=chrom bash scripts/run_gated_fusion_sweep.sh
+#     SHARD=$SLURM_ARRAY_TASK_ID/52 CVS=chrom bash scripts/run_gated_fusion_sweep.sh
 #
 # The runs of different tasks write to different folders, so the tasks never collide. On a single node, the
 # same split over n cores (each run needs about 1 GiB for mendelian and 3 GiB for complex):
@@ -55,6 +68,7 @@ THREADS=${THREADS:-1}       # with networks this small, 1 thread is about 10x fa
 DEVICE=${DEVICE:-cpu}
 CVS=${CVS:-"stratified chrom"}
 SWEEP=${SWEEP:-axes}        # axes: one axis at a time; grid: every combination of the six structural axes
+JOBS=${JOBS:-1}             # how many runs to do at the same time, each on one core (see the JOBS block below)
 BASELINES=${BASELINES:-default}   # which runs compute the baselines: default (only the default configuration,
                                   # which the others are compared against), none (no run: about 5x faster, but
                                   # there is then nothing to compare the gate against) or all
@@ -64,6 +78,14 @@ MODEL_SETS=${MODEL_SETS:-"with_cadd without_cadd"}
 GATED=scripts/gated_fusion/gated_fusion.py
 OUT_ROOT=${OUT_ROOT:-scripts/gated_fusion/results}
 DATA_ROOT=results/pooling_strategies
+SELF=$REPO_ROOT/scripts/$(basename "$0")
+
+# one thread per run: these networks are small, and several threads are slower, not faster. Without this, MKL
+# and OpenMP start one thread per core and the parallel runs fight each other for the cores.
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
+export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
+
 FAILED=()
 SKIPPED=0
 RAN=0
@@ -94,7 +116,9 @@ AXES=(
     "vectors=--gate_input vectors"                # 3B: only the vectors of the models
     "scores=--fusion_level scores"                # 4B: late fusion (one score per model, the scores are mixed)
     "residual=--base_model ag"                    # 5B: gated residual with AlphaGenome as the base
-    "sparse=--top_k 3"                            # sparse gating (mixture of experts): only the 3 largest count
+    "sparse1=--top_k 1"                           # sparse gating (mixture of experts): only the largest weight
+    "sparse2=--top_k 2"                           #   the same with the 2 largest
+    "sparse=--top_k 3"                            #   the same with the 3 largest
     "no_dropout=--modality_dropout 0"             # no modality dropout
     "entropy=--entropy_reg 0.01"                  # penalises weights concentrated on a single model
     "diff_mean_cos=--variant_features diff+mean+cos"   # [ALT-REF, (ALT+REF)/2, cosine distance]
@@ -238,6 +262,27 @@ fi
 
 [ -z "$LIST" ] && check_inputs
 [ -n "$CHECK" ] && { echo "=== every embedding file of [$DATASETS] x [$MODEL_SETS] is there"; exit 0; }
+
+# JOBS=n runs n shards of this same script at the same time, one process on one core each, and waits for them.
+# The shards have SHARD set, so they go straight to the loop below instead of starting shards of their own.
+if [ "$JOBS" -gt 1 ] && [ -z "$SHARD" ] && [ -z "$LIST" ]; then
+    mkdir -p logs
+    echo "=== $JOBS at a time, started $(date). This process only prints the summary at the end:"
+    echo "    the runs are in logs/sweep-0.out to logs/sweep-$((JOBS - 1)).out. Follow them with"
+    echo "    grep -h '^=== gated' logs/sweep-*.out | tail      and      tail -qn1 logs/sweep-*.out"
+    JOB_PIDS=()
+    for j in $(seq 0 $((JOBS - 1))); do
+        SHARD=$j/$JOBS JOBS=1 bash "$SELF" > "logs/sweep-$j.out" 2>&1 &
+        JOB_PIDS+=($!)
+    done
+    STATUS=0
+    for j in "${!JOB_PIDS[@]}"; do
+        wait "${JOB_PIDS[$j]}" || { echo "the runs of logs/sweep-$j.out did not all finish" >&2; STATUS=1; }
+    done
+    echo "=== finished $(date)"
+    grep -h '^=== [0-9]* runs,' logs/sweep-*.out
+    exit $STATUS
+fi
 echo "=== ${#RUNS[@]} runs: ${#CHOSEN[@]} configurations [${CHOSEN[*]%%=*}] x datasets [$DATASETS]" \
      "x model sets [$MODEL_SETS] x cv [$CVS]" $([ "$SHARD_N" -gt 1 ] && echo "| shard $SHARD_I of $SHARD_N")
 
