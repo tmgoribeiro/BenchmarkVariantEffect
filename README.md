@@ -214,6 +214,11 @@ same models without CADD, so that the two can be compared:
 # the 11 configurations (one axis of the CONFIGURAÇÃO block at a time) x 2 datasets x 2 model sets
 CVS=chrom bash scripts/run_gated_fusion_sweep.sh
 
+# or some of them, by name: default, sigmoid (1B), dim (2B), consequence (3A), vectors (3B), scores (4B),
+# residual (5B), sparse (top_k, sparse gating), no_dropout, entropy, diff_mean_cos
+CONFIGS="default sigmoid consequence vectors sparse" CVS=chrom bash scripts/run_gated_fusion_sweep.sh
+
+CHECK=1 bash scripts/run_gated_fusion_sweep.sh            # only check that the embedding files are all there
 LIST=1 CVS=chrom bash scripts/run_gated_fusion_sweep.sh   # print the runs, numbered, without running them
 SWEEP=grid bash scripts/run_gated_fusion_sweep.sh         # every combination of the six structural axes
 ```

@@ -79,20 +79,20 @@ models_of () {
     esac
 }
 
-# --- the configurations: the versions of the CONFIGURAÇÃO block, one axis at a time ---
-# "" is the default (softmax, model, vectors+consequence, vectors, no base model, no top_k, md 0.2, diff)
+# --- the configurations: the versions of the CONFIGURAÇÃO block, one axis at a time, as name=options ---
+# CONFIGS picks some of them by name, e.g. CONFIGS="default sigmoid consequence vectors sparse"
 AXES=(
-    ""
-    "--weight_fn sigmoid"                 # 1B: one independent weight (0-1) per model
-    "--gate_granularity dim"              # 2B: one weight per model and per position of the vector
-    "--gate_input consequence"            # 3A: only the consequence (learns a table of weights per type)
-    "--gate_input vectors"                # 3B: only the vectors of the models
-    "--fusion_level scores"               # 4B: late fusion (one score per model, the scores are mixed)
-    "--base_model ag"                     # 5B: gated residual with AlphaGenome as the base
-    "--top_k 2"                           # mixture of experts: only the 2 largest weights count
-    "--modality_dropout 0"                # no modality dropout
-    "--entropy_reg 0.01"                  # penalises weights concentrated on a single model
-    "--variant_features diff+mean+cos"    # [ALT-REF, (ALT+REF)/2, cosine distance]
+    "default="                                    # softmax, model, vectors+consequence, vectors, md 0.2, diff
+    "sigmoid=--weight_fn sigmoid"                 # 1B: one independent weight (0-1) per model
+    "dim=--gate_granularity dim"                  # 2B: one weight per model and per position of the vector
+    "consequence=--gate_input consequence"        # 3A: only the consequence (a table of weights per type)
+    "vectors=--gate_input vectors"                # 3B: only the vectors of the models
+    "scores=--fusion_level scores"                # 4B: late fusion (one score per model, the scores are mixed)
+    "residual=--base_model ag"                    # 5B: gated residual with AlphaGenome as the base
+    "sparse=--top_k 2"                            # sparse gating (mixture of experts): only the 2 largest count
+    "no_dropout=--modality_dropout 0"             # no modality dropout
+    "entropy=--entropy_reg 0.01"                  # penalises weights concentrated on a single model
+    "diff_mean_cos=--variant_features diff+mean+cos"   # [ALT-REF, (ALT+REF)/2, cosine distance]
 )
 
 # --- every combination of the six structural axes (SWEEP=grid) ---
@@ -105,7 +105,7 @@ grid_configs () {
         [ "$LEVEL" = scores ] && [ "$GRAN" = dim ] && continue
         for BASE in none ag; do
         for TOP_K in none 2; do
-            echo "--weight_fn $WEIGHT_FN --gate_granularity $GRAN --gate_input $GATE_IN --fusion_level $LEVEL --base_model $BASE --top_k $TOP_K"
+            echo "${WEIGHT_FN}_${GRAN}_${GATE_IN}_${LEVEL}_base-${BASE}_top-${TOP_K}=--weight_fn $WEIGHT_FN --gate_granularity $GRAN --gate_input $GATE_IN --fusion_level $LEVEL --base_model $BASE --top_k $TOP_K"
         done
         done
     done
@@ -164,7 +164,7 @@ PY
 
 run_one () {
     DATASET=$1; MODELS=$2; CV=$3; CONFIG=$4
-    NAME="gated $DATASET ${MODELS// /+} $CV ${CONFIG:-default}"
+    NAME="gated $DATASET ${MODELS// /+} $CV ${5:-${CONFIG:-default}}"
     BASELINES=--no_baselines
     needs_baselines "$CONFIG" && BASELINES=
     # the folder the run would write to, to skip it if it is already done
@@ -185,9 +185,24 @@ run_one () {
 }
 
 if [ "$SWEEP" = grid ]; then
-    mapfile -t CONFIGS < <(grid_configs)
+    mapfile -t AVAILABLE < <(grid_configs)
 else
-    CONFIGS=("${AXES[@]}")
+    AVAILABLE=("${AXES[@]}")
+fi
+
+# CONFIGS="name name ..." picks some of them, in that order; unset means all of them
+CHOSEN=()
+if [ -n "${CONFIGS:-}" ]; then
+    for WANTED in $CONFIGS; do
+        FOUND=
+        for ENTRY in "${AVAILABLE[@]}"; do
+            [ "${ENTRY%%=*}" = "$WANTED" ] && { CHOSEN+=("$ENTRY"); FOUND=1; break; }
+        done
+        [ -n "$FOUND" ] || { echo "No configuration is called $WANTED. There is:" >&2
+                             printf '    %s\n' "${AVAILABLE[@]%%=*}" >&2; exit 2; }
+    done
+else
+    CHOSEN=("${AVAILABLE[@]}")
 fi
 
 # the runs, in order: the default configuration of each dataset, model set and cross-validation comes first,
@@ -196,8 +211,8 @@ RUNS=()
 for DATASET in $DATASETS; do
     for SET in $MODEL_SETS; do
         for CV in $CVS; do
-            for CONFIG in "${CONFIGS[@]}"; do
-                RUNS+=("$DATASET|$(models_of $SET)|$CV|$CONFIG")
+            for ENTRY in "${CHOSEN[@]}"; do
+                RUNS+=("$DATASET|$(models_of $SET)|$CV|${ENTRY%%=*}|${ENTRY#*=}")
             done
         done
     done
@@ -213,17 +228,17 @@ fi
 
 [ -z "$LIST" ] && check_inputs
 [ -n "$CHECK" ] && { echo "=== every embedding file of [$DATASETS] x [$MODEL_SETS] is there"; exit 0; }
-echo "=== ${#RUNS[@]} runs: ${#CONFIGS[@]} configurations (SWEEP=$SWEEP) x datasets [$DATASETS]" \
+echo "=== ${#RUNS[@]} runs: ${#CHOSEN[@]} configurations [${CHOSEN[*]%%=*}] x datasets [$DATASETS]" \
      "x model sets [$MODEL_SETS] x cv [$CVS]" $([ "$SHARD_N" -gt 1 ] && echo "| shard $SHARD_I of $SHARD_N")
 
 for i in "${!RUNS[@]}"; do
     [ $((i % SHARD_N)) -eq "$SHARD_I" ] || continue
-    IFS='|' read -r DATASET MODELS CV CONFIG <<< "${RUNS[$i]}"
+    IFS='|' read -r DATASET MODELS CV NAME CONFIG <<< "${RUNS[$i]}"
     if [ -n "$LIST" ]; then
-        echo "[$i] gated $DATASET ${MODELS// /+} $CV ${CONFIG:-default}"
+        printf '[%d] gated %s %s %s %s %s\n' "$i" "$DATASET" "${MODELS// /+}" "$CV" "$NAME" "$CONFIG"
         continue
     fi
-    run_one "$DATASET" "$MODELS" "$CV" "$CONFIG"
+    run_one "$DATASET" "$MODELS" "$CV" "$CONFIG" "$NAME"
 done
 
 [ -n "$LIST" ] && exit 0
