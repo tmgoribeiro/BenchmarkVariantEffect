@@ -20,8 +20,10 @@
 #     bash scripts/run_gated_fusion_sweep.sh
 #
 # CVS=chrom runs a single cross-validation (chrom has one fold per chromosome, about 4x more folds than
-# stratified). DATASETS, MODEL_SETS, SWEEP, PYTHON, THREADS, DEVICE and OUT_ROOT can be overridden from the
-# environment. A run whose metrics.json already exists is skipped, so the sweep can be stopped and resumed.
+# stratified). DATASETS, MODEL_SETS, SWEEP, BASELINES, PYTHON, THREADS, DEVICE and OUT_ROOT can be overridden
+# from the environment. A run whose metrics.json already exists is skipped, so the sweep can be stopped and
+# resumed. BASELINES changes what a run computes but not where it writes, so a run first done with
+# BASELINES=none is skipped afterwards, baselines and all: delete its folder to compute them.
 #
 # CHECK=1 only checks that every embedding file is there, and says nothing else if they are: run it once on the
 # cluster before submitting an array. LIST=1 prints the runs, numbered, without running them; it is also how to
@@ -53,6 +55,9 @@ THREADS=${THREADS:-1}       # with networks this small, 1 thread is about 10x fa
 DEVICE=${DEVICE:-cpu}
 CVS=${CVS:-"stratified chrom"}
 SWEEP=${SWEEP:-axes}        # axes: one axis at a time; grid: every combination of the six structural axes
+BASELINES=${BASELINES:-default}   # which runs compute the baselines: default (only the default configuration,
+                                  # which the others are compared against), none (no run: about 5x faster, but
+                                  # there is then nothing to compare the gate against) or all
 DATASETS=${DATASETS:-"mendelian complex"}
 LMS="ag borzoi dnabert2 grover hyenadna nt"
 MODEL_SETS=${MODEL_SETS:-"with_cadd without_cadd"}
@@ -89,7 +94,7 @@ AXES=(
     "vectors=--gate_input vectors"                # 3B: only the vectors of the models
     "scores=--fusion_level scores"                # 4B: late fusion (one score per model, the scores are mixed)
     "residual=--base_model ag"                    # 5B: gated residual with AlphaGenome as the base
-    "sparse=--top_k 2"                            # sparse gating (mixture of experts): only the 2 largest count
+    "sparse=--top_k 3"                            # sparse gating (mixture of experts): only the 3 largest count
     "no_dropout=--modality_dropout 0"             # no modality dropout
     "entropy=--entropy_reg 0.01"                  # penalises weights concentrated on a single model
     "diff_mean_cos=--variant_features diff+mean+cos"   # [ALT-REF, (ALT+REF)/2, cosine distance]
@@ -114,8 +119,13 @@ grid_configs () {
     done
 }
 
-# the baselines depend on the configuration only through these options (see methods.py: make_mean, make_concat)
+# the baselines depend on the configuration only through these options (see methods.py: make_mean, make_concat),
+# so by default only the default configuration computes them and the others are compared against those.
 needs_baselines () {
+    case "$BASELINES" in
+        none) return 1 ;;
+        all)  return 0 ;;
+    esac
     case "$1" in
         ""|*--fusion_level*|*--modality_dropout*|*--variant_features*) return 0 ;;
         *) return 1 ;;
